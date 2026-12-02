@@ -7,6 +7,7 @@ interface MarkdownMessageProps {
   content: string;
   citations?: CitationItem[];
   activeCitationKey?: string | null;
+  isStreaming?: boolean;
   onSelectCitation: (citation: CitationItem, occurrenceKey?: string) => void;
 }
 
@@ -20,6 +21,7 @@ export function MarkdownMessage({
   content,
   citations = [],
   activeCitationKey,
+  isStreaming = false,
   onSelectCitation,
 }: MarkdownMessageProps) {
   const citationMap = new Map(citations.map((c) => [c.id, c]));
@@ -126,9 +128,12 @@ export function MarkdownMessage({
   return (
     <div className="space-y-1">
       {blocks}
+      {isStreaming && (
+        <span className="inline-block w-1.5 h-4 bg-blue-600 animate-pulse align-middle ml-1 rounded-xs" />
+      )}
 
       {/* Clean Sources Footer Strip */}
-      {citations.length > 0 && (
+      {!isStreaming && citations.length > 0 && (
         <div className="mt-4 pt-3 border-t border-slate-100">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
             แหล่งอ้างอิง ({citations.length})

@@ -31,16 +31,18 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query as FastApiQuery, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.access import AclStore, Box, FileAcl, Visibility
+from scripts.mock_classified_pdfs import generate_classified_mock_pdfs
+
+from app.access import AclStore, Box, BoxRole, FileAcl, Visibility
 from app.chunking import make_chunks
 from app.citations import build_citations_from_hits
 from app.config import Settings, load_env_file
@@ -88,10 +90,25 @@ REPO_PDFS: list[dict[str, Any]] = [
 ]
 
 
+PERSONAS: dict[str, dict[str, Any]] = {
+    "executive": {"id": "executive", "label": "ผู้บริหาร (Lv.3)", "security_level": 3, "departments": {"management", "hr", "sales"}},
+    "staff": {"id": "staff", "label": "พนักงานทั่วไป (Lv.2)", "security_level": 2, "departments": {"hr", "sales"}},
+    "guest": {"id": "guest", "label": "บุคคลภายนอก (Lv.1)", "security_level": 1, "departments": {"public"}},
+}
+
+
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class ChatRequest(BaseModel):
     query: str
     top_k: int = 3
     doc_id: Optional[str] = None
+    doc_ids: Optional[list[str]] = None
+    persona: Literal["executive", "staff", "guest"] = "executive"
+    history: list[HistoryMessage] = []
     mode: Literal["ai_chat", "rag_only"] = "ai_chat"
     api_key: Optional[str] = None
     base_url: Optional[str] = None
@@ -171,6 +188,8 @@ def _index_pdf_into_store(
     filename: str,
     max_pages: Optional[int],
     is_custom: bool = False,
+    security_level: int = 1,
+    access_label: str = "สาธารณะ (Lv.1)",
 ) -> dict[str, Any]:
     assert state.store is not None
     assert state.embedder is not None
@@ -190,7 +209,9 @@ def _index_pdf_into_store(
 
     if chunks:
         indexed_chunks = embed_chunks(chunks, state.embedder)
-        state.acl.register_file(FileAcl(file_id=doc_id, box_id=BOX_ID))
+        state.acl.register_file(
+            FileAcl(file_id=doc_id, box_id=BOX_ID, min_security_level=security_level)
+        )
         state.store.upsert_chunks(doc, indexed_chunks)
 
     meta = {
@@ -202,6 +223,8 @@ def _index_pdf_into_store(
         "chunks_count": len(chunks),
         "units_ok": len(ok_units),
         "is_custom": is_custom,
+        "security_level": security_level,
+        "access_label": access_label,
     }
     state.docs[doc_id] = meta
     log.info(
@@ -310,8 +333,26 @@ async def lifespan(_app: FastAPI):
     )
     state.acl = AclStore()
     state.acl.create_box(Box(box_id=BOX_ID, visibility=Visibility.PUBLIC), owner_user_id="demo_user")
-    state.principal = state.acl.principal_for("demo_user", {"management", "sales"}, 2)
+    for p_id in PERSONAS:
+        state.acl.set_member(BOX_ID, f"demo_{p_id}", BoxRole.VIEWER)
+    state.principal = state.acl.principal_for("demo_executive", {"management", "hr", "sales"}, 3)
     state.store = VectorStore.in_memory(state.acl, state.settings)
+
+    # Index mock classified PDFs (Lv.3 Executive & Lv.2 Staff) for Two-Gate ACL Demo
+    mock_dir = ROOT / "data" / "mock_classified"
+    mock_dir.mkdir(parents=True, exist_ok=True)
+    for m in generate_classified_mock_pdfs():
+        m_path = mock_dir / m["name"]
+        m_path.write_bytes(m["bytes"])
+        _index_pdf_into_store(
+            pdf_path=m_path,
+            doc_id=m["doc_id"],
+            filename=m["name"],
+            max_pages=None,
+            is_custom=False,
+            security_level=m["security_level"],
+            access_label=m["access_label"],
+        )
 
     for spec in REPO_PDFS:
         path: Path = spec["path"]
@@ -322,6 +363,8 @@ async def lifespan(_app: FastAPI):
                 filename=spec["name"],
                 max_pages=spec["max_index_pages"],
                 is_custom=False,
+                security_level=1,
+                access_label="สาธารณะ (Lv.1)",
             )
 
     yield
@@ -348,21 +391,34 @@ def health():
     }
 
 
+def _principal_for_persona(persona_id: str):
+    assert state.acl is not None
+    p = PERSONAS.get(persona_id, PERSONAS["executive"])
+    return state.acl.principal_for(f"demo_{p['id']}", p["departments"], p["security_level"])
+
+
 @app.get("/api/docs")
-def list_docs():
+def list_docs(persona: str = FastApiQuery(default="executive")):
+    principal = _principal_for_persona(persona)
+    assert state.acl is not None
+    visible = [
+        {
+            "id": d["id"],
+            "name": d["name"],
+            "numPages": d["num_pages"],
+            "indexedPages": d["indexed_pages"],
+            "chunksCount": d["chunks_count"],
+            "isCustom": d["is_custom"],
+            "securityLevel": d.get("security_level", 1),
+            "accessLabel": d.get("access_label", "สาธารณะ (Lv.1)"),
+        }
+        for d in state.docs.values()
+        if state.acl.can_access(principal, d["id"])
+    ]
     return {
         "embedder": state.embedder_mode,
-        "docs": [
-            {
-                "id": d["id"],
-                "name": d["name"],
-                "numPages": d["num_pages"],
-                "indexedPages": d["indexed_pages"],
-                "chunksCount": d["chunks_count"],
-                "isCustom": d["is_custom"],
-            }
-            for d in state.docs.values()
-        ],
+        "persona": PERSONAS.get(persona, PERSONAS["executive"]),
+        "docs": visible,
     }
 
 
@@ -550,34 +606,160 @@ def _synthesize_with_llm(
         return None, f"Grounded Synthesizer (LLM fallback: {type(exc).__name__})"
 
 
-@app.post("/api/chat")
-def chat_rag(req: ChatRequest):
+def _rewrite_query_with_history(query: str, history: list[HistoryMessage]) -> tuple[str, bool]:
+    """Rewrites a follow-up question (e.g. 'แล้วปีก่อนหน้านั้นล่ะ?') into a standalone
+    search query using recent conversation turns and Gemini (with fast fallback).
+    """
+    if not history:
+        return query, False
+
+    recent = history[-4:]
+    history_text = "\n".join(
+        f"{'User' if m.role == 'user' else 'Assistant'}: {m.content[:280]}" for m in recent
+    )
+
+    env_vars = load_env_file(ROOT / ".env")
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or env_vars.get("GEMINI_API_KEY") or "").strip()
+    gemini_model = (os.environ.get("GEMINI_MODEL") or env_vars.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+
+    if gemini_key:
+        prompt = (
+            "จากประวัติการสนทนาล่าสุด จงเขียนคำถามล่าสุดของผู้ใช้ใหม่ให้เป็นคำถามที่สมบูรณ์ในตัวเอง "
+            "(Standalone Search Query) เพื่อใช้ค้นหาเอกสาร โดยคงภาษาไทย/คำศัพท์เฉพาะไว้ "
+            "ตอบเฉพาะประโยคคำถามใหม่เท่านั้น ไม่ต้องอธิบายเพิ่ม\n\n"
+            f"ประวัติ:\n{history_text}\n\nคำถามล่าสุด: {query}\nคำถามใหม่:"
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
+        payload = json.dumps(
+            {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 120},
+            }
+        ).encode("utf-8")
+        try:
+            req_obj = urllib.request.Request(
+                url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            with urllib.request.urlopen(req_obj, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                rewritten = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if rewritten and len(rewritten) >= 4:
+                    return rewritten, rewritten != query
+        except Exception as exc:
+            log.warning("Query rewrite failed (%s); using heuristic concatenation", exc)
+
+    # Heuristic fallback if no Gemini key or short query
+    last_user = next((m.content for m in reversed(recent) if m.role == "user"), "")
+    if last_user and len(query) < 40:
+        return f"{last_user} {query}", True
+    return query, False
+
+
+def _stream_gemini_sse(
+    query: str,
+    evidence: list[dict[str, Any]],
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+):
+    """Yields text chunks from Gemini streamGenerateContent?alt=sse."""
+    env_vars = load_env_file(ROOT / ".env")
+    gemini_key = (
+        (api_key if api_key and api_key.strip().startswith("AIza") else "")
+        or os.environ.get("GEMINI_API_KEY")
+        or env_vars.get("GEMINI_API_KEY")
+        or ""
+    ).strip()
+    if not gemini_key:
+        return
+
+    gemini_model = (
+        model
+        or os.environ.get("GEMINI_MODEL")
+        or env_vars.get("GEMINI_MODEL")
+        or "gemini-3.5-flash-lite"
+    ).strip()
+
+    context_blocks = "\n\n".join(
+        f"[{ev['cit_id']}] (Doc: {ev['docName']}, Page {ev['page']}): {ev['full_text'][:1100]}"
+        for ev in evidence
+    )
+    sys_prompt = (
+        "คุณคือ Enterprise RAG AI Assistant ที่ตอบคำถามอย่างแม่นยำและเป็นระบบ\n"
+        "กฎเหล็ก:\n"
+        "1. ตอบโดยอ้างอิงเฉพาะข้อเท็จจริงจาก Context ที่ให้มาเท่านั้น ห้ามแต่งเติม\n"
+        "2. ทุกข้อเท็จจริงต้องใส่ citation tag รูปแบบ [[cit-xxx]] ตรงตาม ID ใน Context\n"
+        "3. จัดรูปแบบเป็น Markdown ที่อ่านง่าย มีหัวข้อและ bullet points ชัดเจน"
+    )
+    user_prompt = f"คำถาม: {query}\n\nContext:\n{context_blocks}"
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{gemini_model}:streamGenerateContent?alt=sse&key={gemini_key}"
+    )
+    payload = json.dumps(
+        {
+            "systemInstruction": {"parts": [{"text": sys_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.1},
+        }
+    ).encode("utf-8")
+    req_obj = urllib.request.Request(
+        url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+    )
+
+    with urllib.request.urlopen(req_obj, timeout=30) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk_json = json.loads(data_str)
+                parts = chunk_json["candidates"][0]["content"]["parts"]
+                for p in parts:
+                    if "text" in p and p["text"]:
+                        yield p["text"]
+            except Exception:
+                continue
+
+
+def _run_retrieval_stage(req: ChatRequest) -> dict[str, Any]:
     assert state.store is not None
     assert state.embedder is not None
-    assert state.principal is not None
 
     t0 = time.perf_counter()
+    principal = _principal_for_persona(req.persona)
+    persona_meta = PERSONAS.get(req.persona, PERSONAS["executive"])
 
-    # Step 1: Thai Normalization + Query Expansion
+    # Step 1: Multi-Turn Query Rewrite + Thai Normalizer + Query Expansion
     t_exp0 = time.perf_counter()
-    norm_q = normalize(req.query)
+    effective_query, was_rewritten = _rewrite_query_with_history(req.query, req.history)
+    norm_q = normalize(effective_query)
     expanded = expand_query(norm_q)
     q_vec = embed_query(expanded.expanded_text, state.embedder)
     t_exp_ms = max(1, int((time.perf_counter() - t_exp0) * 1000))
 
-    # Step 2: Hybrid Vector Search (Qdrant RRF: dense + sparse_bge + sparse_bm25) + ACL
+    # Step 2: Hybrid Vector Search (Qdrant RRF) + Two-Gate ACL
     t_search0 = time.perf_counter()
     search_res = state.store.search(
         query=q_vec,
-        principal=state.principal,
+        principal=principal,
         box_id=BOX_ID,
-        limit=max(12, req.top_k * 4),
+        limit=max(20, req.top_k * 6),
     )
     hits: list[Hit] = list(search_res.hits)
-    if req.doc_id:
-        filtered = [h for h in hits if h.file_id == req.doc_id]
-        if filtered:
-            hits = filtered
+
+    # Apply Document Scope Filter if selected
+    allowed_ids: set[str] | None = None
+    if req.doc_ids:
+        allowed_ids = set(req.doc_ids)
+    elif req.doc_id:
+        allowed_ids = {req.doc_id}
+
+    if allowed_ids is not None:
+        hits = [h for h in hits if h.file_id in allowed_ids]
 
     # Step 3: Salience-Weighted Reranking & Conformal Abstention Gate
     reranked = rerank_hits(norm_q, hits)[:req.top_k] if hits else []
@@ -586,19 +768,13 @@ def chat_rag(req: ChatRequest):
     abstained = decision.should_abstain
     t_search_ms = max(1, int((time.perf_counter() - t_search0) * 1000))
 
-    # Step 4: Sentence-level Citation Building + PyMuPDF Bounding Box Alignment
+    # Step 4: Citation Building + PyMuPDF Bounding Box Alignment
     t_cit0 = time.perf_counter()
     citations_out: list[dict[str, Any]] = []
     evidence_items: list[dict[str, Any]] = []
-    answer_lines: list[str] = []
-    gen_engine_label = "RAG Retrieval Only (Raw Chunks)"
 
-    if abstained:
-        answer_lines.append("### ไม่พบหลักฐานเพียงพอในเอกสาร (Conformal Abstention Gate)\n")
-        answer_lines.append(decision.fallback_message or FALLBACK_ABSTAIN_MESSAGE)
-    else:
+    if not abstained:
         build_citations_from_hits([r.hit for r in reranked])
-
         for idx, rh in enumerate(reranked, start=1):
             hit = rh.hit
             doc_meta = state.docs.get(hit.file_id)
@@ -642,52 +818,24 @@ def chat_rag(req: ChatRequest):
                 }
             )
 
-        if req.mode == "rag_only":
-            gen_engine_label = "RAG Retrieval Only (Pure Evidence Inspection)"
-            answer_lines.append("### ผลการทดสอบ RAG Retrieval (แสดงหลักฐานดิบ + คะแนน Rerank)\n")
-            for ev in evidence_items:
-                answer_lines.append(
-                    f"- **Rank #{ev['label']} • {ev['docName']} (หน้า {ev['page']})** "
-                    f"`Rerank: {ev['score']:.3f}` `Lexical: {ev['lexical_overlap']:.2f}`\n"
-                    f"  {ev['short_snippet']} [[{ev['cit_id']}]]"
-                )
-        else:
-            llm_text, engine_label = _synthesize_with_llm(
-                query=req.query,
-                evidence=evidence_items,
-                api_key=req.api_key,
-                base_url=req.base_url,
-                model=req.model,
-            )
-            gen_engine_label = engine_label
-            if llm_text:
-                answer_lines.append(llm_text)
-            else:
-                answer_lines.append("### คำตอบแบบ Grounded Summary จากหลักฐานในเอกสาร\n")
-                for ev in evidence_items:
-                    answer_lines.append(
-                        f"- **จากเอกสาร {ev['docName']} (หน้า {ev['page']}):** "
-                        f"{ev['short_snippet']} [[{ev['cit_id']}]]"
-                    )
-
     t_cit_ms = max(1, int((time.perf_counter() - t_cit0) * 1000))
     total_ms = max(1, int((time.perf_counter() - t0) * 1000))
-
     top_sim = citations_out[0]["similarity"] if citations_out else 0.0
-    exp_preview = expanded.expanded_text[:60] + ("..." if len(expanded.expanded_text) > 60 else "")
+    exp_preview = expanded.expanded_text[:55] + ("..." if len(expanded.expanded_text) > 55 else "")
+    rewrite_note = f'Rewritten: "{effective_query[:45]}" • ' if was_rewritten else ""
 
     pipeline_steps = [
         {
             "id": "step-1",
-            "title": "1. Thai Normalizer, Query Expansion & Embedding",
-            "detail": f"{state.embedder_mode} • Expanded: \"{exp_preview}\"",
+            "title": "1. Multi-Turn Rewrite, Normalizer & Query Expansion",
+            "detail": f"{rewrite_note}{state.embedder_mode} • Expanded: \"{exp_preview}\"",
             "durationMs": t_exp_ms,
             "status": "done",
         },
         {
             "id": "step-2",
-            "title": "2. Qdrant Hybrid RRF + Salience Reranking",
-            "detail": f"Candidate Pool: {len(hits)} → Top-{len(reranked)} • Max Score: {top_sim:.2f}",
+            "title": f"2. Two-Gate ACL ({persona_meta['label']}) + Hybrid RRF",
+            "detail": f"Candidates: {len(hits)} → Top-{len(reranked)} • Max Score: {top_sim:.2f}",
             "durationMs": t_search_ms,
             "status": "done",
         },
@@ -695,9 +843,9 @@ def chat_rag(req: ChatRequest):
             "id": "step-3",
             "title": "3. Conformal Gate, BBox Alignment & Generation",
             "detail": (
-                "Abstained (Low Evidence)"
+                f"Abstained (Zero-Leakage / Low Evidence) • {total_ms} ms"
                 if abstained
-                else f"{gen_engine_label} • {len(citations_out)} Citations • {total_ms} ms"
+                else f"{len(citations_out)} Real PDF Citations Verified • {total_ms} ms"
             ),
             "durationMs": t_cit_ms,
             "status": "done",
@@ -705,8 +853,137 @@ def chat_rag(req: ChatRequest):
     ]
 
     return {
-        "answer": "\n".join(answer_lines),
-        "citations": citations_out,
-        "pipelineSteps": pipeline_steps,
+        "effective_query": effective_query,
         "abstained": abstained,
+        "fallback_message": decision.fallback_message or FALLBACK_ABSTAIN_MESSAGE,
+        "citations": citations_out,
+        "evidence": evidence_items,
+        "pipelineSteps": pipeline_steps,
     }
+
+
+@app.post("/api/chat")
+def chat_rag(req: ChatRequest):
+    ret = _run_retrieval_stage(req)
+    answer_lines: list[str] = []
+
+    if ret["abstained"]:
+        answer_lines.append("### ไม่พบหลักฐานในเอกสารที่ท่านมีสิทธิ์เข้าถึง (ACL / Abstention Gate)\n")
+        answer_lines.append(ret["fallback_message"])
+    elif req.mode == "rag_only":
+        answer_lines.append("### ผลการทดสอบ RAG Retrieval (แสดงหลักฐานดิบ + คะแนน Rerank)\n")
+        for ev in ret["evidence"]:
+            answer_lines.append(
+                f"- **Rank #{ev['label']} • {ev['docName']} (หน้า {ev['page']})** "
+                f"`Rerank: {ev['score']:.3f}` `Lexical: {ev['lexical_overlap']:.2f}`\n"
+                f"  {ev['short_snippet']} [[{ev['cit_id']}]]"
+            )
+    else:
+        llm_text, _engine = _synthesize_with_llm(
+            query=ret["effective_query"],
+            evidence=ret["evidence"],
+            api_key=req.api_key,
+            base_url=req.base_url,
+            model=req.model,
+        )
+        if llm_text:
+            answer_lines.append(llm_text)
+        else:
+            answer_lines.append("### คำตอบแบบ Grounded Summary จากหลักฐานในเอกสาร\n")
+            for ev in ret["evidence"]:
+                answer_lines.append(
+                    f"- **จากเอกสาร {ev['docName']} (หน้า {ev['page']}):** "
+                    f"{ev['short_snippet']} [[{ev['cit_id']}]]"
+                )
+
+    return {
+        "answer": "\n".join(answer_lines),
+        "citations": ret["citations"],
+        "pipelineSteps": ret["pipelineSteps"],
+        "abstained": ret["abstained"],
+    }
+
+
+@app.post("/api/chat/stream")
+def chat_rag_stream(req: ChatRequest):
+    ret = _run_retrieval_stage(req)
+
+    def sse_event(event_name: str, payload: dict[str, Any]) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def event_generator():
+        # 1. Immediately send metadata (citations + pipeline steps)
+        yield sse_event(
+            "meta",
+            {
+                "citations": ret["citations"],
+                "pipelineSteps": ret["pipelineSteps"],
+                "abstained": ret["abstained"],
+                "rewrittenQuery": ret["effective_query"],
+            },
+        )
+
+        # 2. Stream answer text
+        if ret["abstained"]:
+            msg = (
+                "### ไม่พบหลักฐานในเอกสารที่ท่านมีสิทธิ์เข้าถึง (ACL / Abstention Gate)\n\n"
+                + ret["fallback_message"]
+            )
+            yield sse_event("delta", {"text": msg})
+        elif req.mode == "rag_only":
+            lines = ["### ผลการทดสอบ RAG Retrieval (แสดงหลักฐานดิบ + คะแนน Rerank)\n"]
+            for ev in ret["evidence"]:
+                lines.append(
+                    f"- **Rank #{ev['label']} • {ev['docName']} (หน้า {ev['page']})** "
+                    f"`Rerank: {ev['score']:.3f}` `Lexical: {ev['lexical_overlap']:.2f}`\n"
+                    f"  {ev['short_snippet']} [[{ev['cit_id']}]]"
+                )
+            full_text = "\n".join(lines)
+            for i in range(0, len(full_text), 48):
+                yield sse_event("delta", {"text": full_text[i : i + 48]})
+                time.sleep(0.012)
+        else:
+            streamed_any = False
+            try:
+                for token in _stream_gemini_sse(
+                    query=ret["effective_query"],
+                    evidence=ret["evidence"],
+                    api_key=req.api_key,
+                    model=req.model,
+                ):
+                    streamed_any = True
+                    yield sse_event("delta", {"text": token})
+            except Exception as exc:
+                log.warning("Gemini SSE stream failed (%s); falling back", exc)
+
+            if not streamed_any:
+                llm_text, _ = _synthesize_with_llm(
+                    query=ret["effective_query"],
+                    evidence=ret["evidence"],
+                    api_key=req.api_key,
+                    base_url=req.base_url,
+                    model=req.model,
+                )
+                fallback_text = llm_text or (
+                    "### คำตอบแบบ Grounded Summary จากหลักฐานในเอกสาร\n\n"
+                    + "\n".join(
+                        f"- **จากเอกสาร {ev['docName']} (หน้า {ev['page']}):** "
+                        f"{ev['short_snippet']} [[{ev['cit_id']}]]"
+                        for ev in ret["evidence"]
+                    )
+                )
+                for i in range(0, len(fallback_text), 40):
+                    yield sse_event("delta", {"text": fallback_text[i : i + 40]})
+                    time.sleep(0.012)
+
+        yield sse_event("done", {"ok": True})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

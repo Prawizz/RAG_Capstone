@@ -2,26 +2,27 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Bot,
+  Building2,
+  Check,
   Cpu,
   FileUp,
+  Globe,
   Loader2,
+  Lock,
   PanelRightOpen,
+  Settings,
+  ShieldCheck,
   Sparkles,
   User,
+  X,
 } from 'lucide-react';
-import { motion } from 'framer-motion';
-import type { ChatMessage, CitationItem, LoadedPdfDoc } from '../types/rag';
+import { AnimatePresence, motion } from 'framer-motion';
+import type { ChatMessage, CitationItem, LoadedPdfDoc, PersonaId } from '../types/rag';
 import type { RagMode } from '../App';
 import { PRESET_PROMPTS, PROJECT_SUBTITLE, PROJECT_TITLE } from '../data/demoScenario';
 import { PipelineStepper } from './PipelineStepper';
 import { MarkdownMessage } from './MarkdownMessage';
 import { cn } from '../lib/utils';
-
-interface LlmConfig {
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-}
 
 interface ChatPaneProps {
   messages: ChatMessage[];
@@ -29,8 +30,11 @@ interface ChatPaneProps {
   embedderLabel: string;
   ragMode: RagMode;
   onChangeRagMode: (mode: RagMode) => void;
-  llmConfig: LlmConfig;
-  onChangeLlmConfig: (cfg: LlmConfig) => void;
+  persona: PersonaId;
+  onChangePersona: (persona: PersonaId) => void;
+  selectedDocIds: string[];
+  onToggleDocFilter: (docId: string) => void;
+  onClearDocFilter: () => void;
   isGenerating: boolean;
   isPdfOpen: boolean;
   activeCitationKey: string | null;
@@ -40,14 +44,55 @@ interface ChatPaneProps {
   onUploadPdf: (file: File) => void;
 }
 
+const PERSONA_OPTIONS: Array<{
+  id: PersonaId;
+  label: string;
+  badge: string;
+  activeClass: string;
+}> = [
+  {
+    id: 'executive',
+    label: 'ผู้บริหาร',
+    badge: 'Lv.3',
+    activeClass: 'bg-rose-50 text-rose-700 border-rose-200 shadow-2xs',
+  },
+  {
+    id: 'staff',
+    label: 'พนักงาน',
+    badge: 'Lv.2',
+    activeClass: 'bg-amber-50 text-amber-800 border-amber-200 shadow-2xs',
+  },
+  {
+    id: 'guest',
+    label: 'บุคคลภายนอก',
+    badge: 'Lv.1',
+    activeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200 shadow-2xs',
+  },
+];
+
+function levelPillClass(level?: number) {
+  if (level === 3) return 'bg-rose-100 text-rose-700';
+  if (level === 2) return 'bg-amber-100 text-amber-800';
+  return 'bg-emerald-100 text-emerald-700';
+}
+
+function LevelIcon({ level }: { level?: number }) {
+  if (level === 3) return <Lock className="w-2.5 h-2.5 shrink-0" />;
+  if (level === 2) return <Building2 className="w-2.5 h-2.5 shrink-0" />;
+  return <Globe className="w-2.5 h-2.5 shrink-0" />;
+}
+
 export function ChatPane({
   messages,
   docs,
   embedderLabel,
   ragMode,
   onChangeRagMode,
-  llmConfig,
-  onChangeLlmConfig,
+  persona,
+  onChangePersona,
+  selectedDocIds,
+  onToggleDocFilter,
+  onClearDocFilter,
   isGenerating,
   isPdfOpen,
   activeCitationKey,
@@ -57,7 +102,7 @@ export function ChatPane({
   onUploadPdf,
 }: ChatPaneProps) {
   const [input, setInput] = useState('');
-  const showLlmSettings = false;
+  const [showSettings, setShowSettings] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -82,23 +127,25 @@ export function ChatPane({
   };
 
   const isEmpty = messages.length === 0;
+  const personaLevel = persona === 'executive' ? 3 : persona === 'staff' ? 2 : 1;
+  const visiblePresets = PRESET_PROMPTS.filter((p) => personaLevel >= p.minLevel);
 
   return (
     <div className="flex flex-col h-full bg-white relative overflow-hidden">
-      {/* Top Header */}
-      <header className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-slate-100 bg-white/90 backdrop-blur-md z-10 shrink-0">
+      {/* Clean Distraction-Free Top Header */}
+      <header className="flex items-center justify-between px-4 sm:px-6 py-2.5 border-b border-slate-100 bg-white/90 backdrop-blur-md z-20 shrink-0 gap-2">
         <div className="flex items-center gap-3 min-w-0">
           <img
             src="/logo-header.svg"
             alt={PROJECT_TITLE}
             className="h-8 w-auto object-contain shrink-0"
           />
-          <div className="min-w-0">
+          <div className="min-w-0 hidden xl:block">
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-semibold text-slate-900 truncate font-display">
                 {PROJECT_TITLE}
               </h1>
-              <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/70">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                 {embedderLabel}
               </span>
@@ -108,9 +155,9 @@ export function ChatPane({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {/* Mode Toggle: Real AI vs RAG Test Only */}
+          {/* Mode Toggle: Real AI vs RAG Test Only (back on main header) */}
           <div
-            className="hidden sm:inline-flex items-center p-0.5 rounded-full bg-slate-100 border border-slate-200/80"
+            className="inline-flex items-center p-0.5 rounded-full bg-slate-100 border border-slate-200/80"
             role="group"
             aria-label="RAG Execution Mode"
           >
@@ -123,7 +170,7 @@ export function ChatPane({
                   ? 'bg-white text-blue-700 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               )}
-              title="ใช้ AI สังเคราะห์คำตอบจากหลักฐานที่ RAG ค้นพบ"
+              title="ใช้ Gemini AI สังเคราะห์คำตอบแบบ Streaming จากหลักฐานที่ RAG ค้นพบ"
             >
               <Sparkles className="w-3 h-3" />
               <span>ใช้ AI จริง</span>
@@ -159,7 +206,7 @@ export function ChatPane({
             title="Upload your own PDF file for live Q&A"
           >
             <FileUp className="w-3.5 h-3.5 text-blue-600" />
-            <span>Load Custom PDF</span>
+            <span className="hidden sm:inline">Load Custom PDF</span>
           </button>
 
           {!isPdfOpen && (
@@ -169,49 +216,145 @@ export function ChatPane({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200/80 transition-colors cursor-pointer"
             >
               <PanelRightOpen className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Inspect PDF ({docs.length})</span>
+              <span className="hidden sm:inline">PDF ({docs.length})</span>
             </button>
           )}
+
+          {/* Neutral Gray Settings Button */}
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium border transition-colors cursor-pointer',
+              showSettings
+                ? 'bg-slate-200 text-slate-900 border-slate-300'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 hover:text-slate-800 border-slate-200/80'
+            )}
+            title="ตั้งค่าระบบ (โหมดการทำงาน, สิทธิ์ผู้ใช้ ACL, กรองเอกสาร)"
+            aria-label="System Settings"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">ตั้งค่า</span>
+          </button>
         </div>
       </header>
 
-      {/* Collapsible LLM Config Bar */}
-      {showLlmSettings && (
-        <div className="px-4 sm:px-6 py-2.5 bg-[#F8FAFC] border-b border-slate-200/80 flex flex-wrap items-center gap-2 text-xs z-10">
-          <span className="font-semibold text-slate-700">LLM Config (Optional):</span>
-          <input
-            type="password"
-            value={llmConfig.apiKey}
-            onChange={(e) => onChangeLlmConfig({ ...llmConfig, apiKey: e.target.value })}
-            placeholder="OpenAI / OpenRouter API Key (เว้นว่าง = ใช้ Local Ollama / Synthesizer)"
-            className="flex-1 min-w-[200px] px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-blue-400"
-          />
-          <input
-            type="text"
-            value={llmConfig.baseUrl}
-            onChange={(e) => onChangeLlmConfig({ ...llmConfig, baseUrl: e.target.value })}
-            placeholder="Base URL (e.g. http://127.0.0.1:11434/v1)"
-            className="w-52 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-blue-400"
-          />
-          <input
-            type="text"
-            value={llmConfig.model}
-            onChange={(e) => onChangeLlmConfig({ ...llmConfig, model: e.target.value })}
-            placeholder="Model (e.g. gpt-4o-mini)"
-            className="w-36 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-blue-400"
-          />
-        </div>
-      )}
+      {/* Collapsible Settings Drawer (Hidden by default so main screen stays clean) */}
+      <AnimatePresence initial={false}>
+        {showSettings && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.2, ease: 'easeOut' }}
+            className="overflow-hidden border-b border-slate-200/80 bg-[#F8FAFC] z-10 shrink-0"
+          >
+            <div className="px-4 sm:px-6 py-3.5 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  ตั้งค่าสิทธิ์ผู้ใช้และขอบเขตเอกสาร (ACL &amp; Document Scope)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowSettings(false)}
+                  className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer"
+                  aria-label="Close Settings"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* 1. ACL Persona Switcher */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-slate-600 w-28 shrink-0">
+                  <ShieldCheck className="w-3.5 h-3.5 text-slate-500" />
+                  สิทธิ์ผู้ใช้ (ACL):
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PERSONA_OPTIONS.map((p) => {
+                    const active = persona === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => onChangePersona(p.id)}
+                        className={cn(
+                          'inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-all cursor-pointer',
+                          active
+                            ? p.activeClass
+                            : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                        )}
+                      >
+                        <span>{p.label}</span>
+                        <span className="text-[10px] opacity-80 font-semibold">{p.badge}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3. Document Scope Filter */}
+              <div className="flex flex-wrap items-start gap-2">
+                <span className="text-[11.5px] font-medium text-slate-600 w-28 shrink-0 pt-1">
+                  ขอบเขตเอกสาร:
+                </span>
+                <div className="flex-1 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onClearDocFilter}
+                    className={cn(
+                      'px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer',
+                      selectedDocIds.length === 0
+                        ? 'bg-slate-800 text-white border-slate-800'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    )}
+                  >
+                    ทุกไฟล์ที่สิทธิ์ถึง ({docs.length})
+                  </button>
+                  {docs.map((doc) => {
+                    const selected = selectedDocIds.includes(doc.id);
+                    return (
+                      <button
+                        key={doc.id}
+                        type="button"
+                        onClick={() => onToggleDocFilter(doc.id)}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all cursor-pointer',
+                          selected
+                            ? 'bg-blue-50 text-blue-800 border-blue-300 ring-1 ring-blue-200'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        )}
+                      >
+                        {selected && <Check className="w-3 h-3 text-blue-600 shrink-0" />}
+                        <span className="max-w-[160px] truncate">{doc.name}</span>
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9.5px] font-semibold',
+                            levelPillClass(doc.securityLevel)
+                          )}
+                        >
+                          <LevelIcon level={doc.securityLevel} />
+                          <span>Lv.{doc.securityLevel ?? 1}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Scrollable Chat Stream */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-36">
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-40">
         <div className="mx-auto max-w-[768px]">
           {isEmpty ? (
             <motion.div
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.35, ease: 'easeOut' }}
-              className="py-10 sm:py-16 text-center"
+              className="py-10 sm:py-14 text-center"
             >
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 text-blue-700 text-xs font-medium border border-blue-100 mb-4">
                 <Sparkles className="w-3.5 h-3.5" />
@@ -226,7 +369,7 @@ export function ChatPane({
                 หรืออัปโหลดไฟล์ PDF ใหม่เพื่อทดสอบสดได้ตลอดเวลา
               </p>
 
-              {/* Loaded Docs Pills */}
+              {/* Visible Docs under current Persona */}
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
                 {docs.map((doc) => (
                   <button
@@ -235,7 +378,15 @@ export function ChatPane({
                     onClick={onTogglePdfPane}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F0F4F9] hover:bg-slate-200/70 text-xs text-slate-700 border border-slate-200/60 transition-colors cursor-pointer"
                   >
-                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold',
+                        levelPillClass(doc.securityLevel)
+                      )}
+                    >
+                      <LevelIcon level={doc.securityLevel} />
+                      <span>Lv.{doc.securityLevel ?? 1}</span>
+                    </span>
                     <span className="font-medium">{doc.name}</span>
                     <span className="text-slate-400">({doc.numPages} หน้า)</span>
                   </button>
@@ -257,7 +408,11 @@ export function ChatPane({
                 >
                   {msg.role === 'assistant' && (
                     <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0 mt-0.5 shadow-xs">
-                      <Bot className="w-4 h-4" />
+                      {msg.isStreaming ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Bot className="w-4 h-4" />
+                      )}
                     </div>
                   )}
 
@@ -271,16 +426,26 @@ export function ChatPane({
                   >
                     {msg.role === 'assistant' ? (
                       <div>
-                        {msg.pipelineSteps && (
+                        {msg.pipelineSteps && msg.pipelineSteps.length > 0 && (
                           <PipelineStepper steps={msg.pipelineSteps} />
                         )}
-                        <MarkdownMessage
-                          messageId={msg.id}
-                          content={msg.content}
-                          citations={msg.citations}
-                          activeCitationKey={activeCitationKey}
-                          onSelectCitation={onSelectCitation}
-                        />
+                        {msg.content ? (
+                          <MarkdownMessage
+                            messageId={msg.id}
+                            content={msg.content}
+                            citations={msg.citations}
+                            activeCitationKey={activeCitationKey}
+                            isStreaming={msg.isStreaming}
+                            onSelectCitation={onSelectCitation}
+                          />
+                        ) : (
+                          <div className="rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-4 py-3 text-xs text-slate-600 flex items-center gap-2">
+                            <span className="inline-block w-2 h-2 rounded-full bg-blue-500 animate-ping" />
+                            <span>
+                              กำลังค้นหา Hybrid Vector &amp; สแกนพิกัดในเอกสาร...
+                            </span>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <p className="whitespace-pre-wrap">{msg.content}</p>
@@ -294,43 +459,29 @@ export function ChatPane({
                   )}
                 </motion.div>
               ))}
-
-              {isGenerating && (
-                <div className="flex items-start gap-3.5">
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shrink-0">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  </div>
-                  <div className="flex-1 rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-4 py-3 text-xs text-slate-600 flex items-center gap-2">
-                    <span className="inline-block w-2 h-2 rounded-full bg-blue-500 animate-ping" />
-                    <span>
-                      กำลังค้นหา Vector &amp; สแกนพิกัด Text Layer ในเอกสาร PDF...
-                    </span>
-                  </div>
-                </div>
-              )}
               <div ref={scrollEndRef} />
             </div>
           )}
         </div>
       </div>
 
-      {/* Bottom Floating Input Zone (Fitts's Law + Glassmorphism) */}
+      {/* Bottom Floating Input Zone */}
       <div className="absolute bottom-0 inset-x-0 pointer-events-none bg-gradient-to-t from-white via-white/95 to-transparent pt-6 pb-4 px-4 sm:px-6">
-        <div className="mx-auto max-w-[768px] pointer-events-auto space-y-2.5">
-          {/* Preset Prompt Chips */}
-          <div className="flex flex-wrap items-center gap-2">
-            {PRESET_PROMPTS.map((preset) => (
+        <div className="mx-auto max-w-[768px] pointer-events-auto space-y-2">
+          {/* Preset Prompt Chips (filtered by current ACL persona level) */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {visiblePresets.map((preset) => (
               <button
                 key={preset.id}
                 type="button"
                 disabled={isGenerating}
                 onClick={() => onSendQuery(preset.query)}
-                className="group inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs bg-white/90 hover:bg-blue-50/90 text-slate-700 hover:text-blue-700 border border-slate-200/90 hover:border-blue-300 shadow-2xs transition-all cursor-pointer disabled:opacity-50"
+                className="group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] bg-white/90 hover:bg-blue-50/90 text-slate-700 hover:text-blue-700 border border-slate-200/90 hover:border-blue-300 shadow-2xs transition-all cursor-pointer disabled:opacity-50"
               >
                 <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 group-hover:bg-blue-100 text-slate-600 group-hover:text-blue-700">
                   {preset.tag}
                 </span>
-                <span className="truncate max-w-[260px] sm:max-w-[340px]">
+                <span className="truncate max-w-[230px] sm:max-w-[280px]">
                   {preset.label}
                 </span>
               </button>
@@ -346,7 +497,7 @@ export function ChatPane({
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="ถามคำถามจากเอกสาร PDF ที่โหลดอยู่ (รองรับทั้งไทยและอังกฤษ)..."
+              placeholder="ถามคำถาม หรือถามต่อจากบริบทเดิมได้เลย..."
               className="flex-1 bg-transparent text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none"
             />
             <button

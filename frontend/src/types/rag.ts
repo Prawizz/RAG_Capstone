@@ -39,12 +39,16 @@ export interface ChatMessage {
   isStreaming?: boolean;
 }
 
+export type PersonaId = 'executive' | 'staff' | 'guest';
+
 export interface LoadedPdfDoc {
   id: string;
   name: string;
   data: Uint8Array;
   numPages: number;
   isCustom?: boolean;
+  securityLevel?: number;
+  accessLabel?: string;
 }
 
 export interface IndexedParagraph {
