@@ -125,6 +125,15 @@ export function MarkdownMessage({
 
   flushList(lines.length);
 
+  // Only show sources in the footer that were actually cited in the response text
+  const usedIds = new Set<string>();
+  const usedRegex = /\[\[([^\]]+)\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = usedRegex.exec(content)) !== null) {
+    usedIds.add(match[1].trim());
+  }
+  const citedSources = citations.filter((c) => usedIds.has(c.id));
+
   return (
     <div className="space-y-1">
       {blocks}
@@ -132,14 +141,14 @@ export function MarkdownMessage({
         <span className="inline-block w-1.5 h-4 bg-blue-600 animate-pulse align-middle ml-1 rounded-xs" />
       )}
 
-      {/* Clean Sources Footer Strip */}
-      {!isStreaming && citations.length > 0 && (
+      {/* Clean Sources Footer Strip (only actually cited sources) */}
+      {!isStreaming && citedSources.length > 0 && (
         <div className="mt-4 pt-3 border-t border-slate-100">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-            แหล่งอ้างอิง ({citations.length})
+            แหล่งอ้างอิง ({citedSources.length})
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {citations.map((cit) => {
+            {citedSources.map((cit) => {
               const cardKey = `${messageId}:card:${cit.id}`;
               return (
                 <CitationBadge
