@@ -238,8 +238,14 @@ def _index_pdf_into_store(
     return meta
 
 
-def _find_bbox_on_pdf_page(pdf_bytes: bytes, page_num: int, text_snippet: str) -> dict[str, float]:
-    """Locates the real bounding box [top%, left%, width%, height%] on a PDF page using PyMuPDF."""
+def _find_bbox_on_pdf_page(
+    pdf_bytes: bytes,
+    page_num: int,
+    text_snippet: str,
+    query: str = "",
+) -> dict[str, float]:
+    """Locates the most query-relevant paragraph bounding box [top%, left%, width%, height%]
+    on a real PDF page using PyMuPDF block scoring + search_for fallback."""
     default_box = {"top": 18.0, "left": 8.0, "width": 84.0, "height": 14.0}
     try:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
@@ -250,54 +256,87 @@ def _find_bbox_on_pdf_page(pdf_bytes: bytes, page_num: int, text_snippet: str) -
         page = doc[page_num - 1]
         pw, ph = page.rect.width, page.rect.height
 
-        # Clean snippet and try progressively shorter search phrases
-        clean = re.sub(r"\s+", " ", text_snippet).strip()
-        candidates: list[str] = []
-        words = clean.split(" ")
-        if len(words) >= 6:
-            candidates.append(" ".join(words[:8]))
-            candidates.append(" ".join(words[:5]))
-        if len(clean) >= 24:
-            candidates.append(clean[:45])
-            candidates.append(clean[:25])
-        # Also try longest non-trivial lines/phrases
-        for token in sorted(words, key=len, reverse=True)[:4]:
-            if len(token) >= 5:
-                candidates.append(token)
+        # Build query tokens (English words + Thai segments/3-grams for unspaced Thai)
+        q_raw_tokens = re.findall(r"[a-zA-Z0-9ก-๙]{2,}", query.lower())
+        q_tokens: set[str] = set(q_raw_tokens)
+        for tok in q_raw_tokens:
+            if len(tok) >= 6 and any("\u0e00" <= ch <= "\u0e7f" for ch in tok):
+                for i in range(0, len(tok) - 3):
+                    q_tokens.add(tok[i : i + 4])
+
+        snip_tokens = {
+            w.lower()
+            for w in re.findall(r"[a-zA-Z0-9ก-๙]{3,}", text_snippet)
+        }
+
+        blocks = [
+            b
+            for b in page.get_text("blocks")
+            if len(str(b[4]).strip()) >= 12
+        ]
+
+        best_idx = -1
+        best_score = -999.0
+
+        if blocks:
+            for idx, blk in enumerate(blocks):
+                x0, y0, x1, y1, raw_txt = blk[0], blk[1], blk[2], blk[3], str(blk[4])
+                blk_lower = re.sub(r"\s+", " ", raw_txt).strip().lower()
+
+                score = 0.0
+                for qt in q_tokens:
+                    if qt in blk_lower:
+                        score += 3.0 if len(qt) >= 4 else 1.5
+
+                # Tie-breaker: overlap with retrieved chunk text
+                snip_hits = sum(1 for st in list(snip_tokens)[:25] if st in blk_lower)
+                score += min(5.0, snip_hits * 0.4)
+
+                # Penalize top header / classification banner / bottom footer
+                if y0 < ph * 0.12 or y0 > ph * 0.90:
+                    score -= 4.5
+                # Slight bonus for substantial body paragraphs
+                if len(blk_lower) >= 60:
+                    score += 1.5
+
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
 
         rects: list[pymupdf.Rect] = []
-        for cand in candidates:
-            found = page.search_for(cand)
-            if found:
-                rects = found
-                break
+        if best_idx >= 0:
+            chosen = blocks[best_idx]
+            chosen_rect = pymupdf.Rect(chosen[0], chosen[1], chosen[2], chosen[3])
+            rects.append(chosen_rect)
 
-        if not rects:
-            # Fallback: find text block with highest word overlap
-            query_tokens = {w.lower() for w in words if len(w) >= 3}
-            best_block = None
-            best_overlap = 0
-            for blk in page.get_text("blocks"):
-                blk_text = str(blk[4]).lower()
-                overlap = sum(1 for t in query_tokens if t in blk_text)
-                if overlap > best_overlap:
-                    best_overlap = overlap
-                    best_block = blk
-            if best_block is not None:
-                rects = [pymupdf.Rect(best_block[0], best_block[1], best_block[2], best_block[3])]
+            # If chosen block is a short heading, also include the body block right below it
+            chosen_text = str(chosen[4]).strip()
+            if len(chosen_text) < 85 and best_idx + 1 < len(blocks):
+                nxt = blocks[best_idx + 1]
+                if 0 <= (nxt[1] - chosen[3]) <= 36:
+                    rects.append(pymupdf.Rect(nxt[0], nxt[1], nxt[2], nxt[3]))
+        else:
+            # Fallback to search_for on non-header part of snippet
+            clean = re.sub(r"\s+", " ", text_snippet).strip()
+            words = clean.split(" ")
+            for cand in (
+                " ".join(words[:6]) if len(words) >= 6 else clean[:40],
+                clean[:25],
+            ):
+                found = page.search_for(cand)
+                if found:
+                    rects = found
+                    break
 
         doc.close()
 
         if not rects:
             return default_box
 
-        # Merge first cluster of rects near the first match
-        anchor = rects[0]
-        nearby = [r for r in rects if abs(r.y0 - anchor.y0) < 90]
-        x0 = min(r.x0 for r in nearby)
-        y0 = min(r.y0 for r in nearby)
-        x1 = max(r.x1 for r in nearby)
-        y1 = max(r.y1 for r in nearby)
+        x0 = min(r.x0 for r in rects)
+        y0 = min(r.y0 for r in rects)
+        x1 = max(r.x1 for r in rects)
+        y1 = max(r.y1 for r in rects)
 
         pad_x, pad_y = 6.0, 4.0
         top = max(0.0, ((y0 - pad_y) / ph) * 100.0)
@@ -783,7 +822,7 @@ def _run_retrieval_stage(req: ChatRequest) -> dict[str, Any]:
             cit_id = f"cit-{uuid.uuid4().hex[:6]}-{idx}"
 
             bbox = (
-                _find_bbox_on_pdf_page(doc_meta["bytes"], page_num, hit.text)
+                _find_bbox_on_pdf_page(doc_meta["bytes"], page_num, hit.text, query=effective_query)
                 if doc_meta
                 else {"top": 18.0, "left": 8.0, "width": 84.0, "height": 14.0}
             )
