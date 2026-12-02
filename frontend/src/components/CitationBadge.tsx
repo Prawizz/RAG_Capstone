@@ -6,43 +6,67 @@ import { cn } from '../lib/utils';
 interface CitationBadgeProps {
   citation: CitationItem;
   isActive: boolean;
-  onSelect: (citation: CitationItem) => void;
+  occurrenceKey?: string;
+  variant?: 'inline' | 'card';
+  onSelect: (citation: CitationItem, occurrenceKey?: string) => void;
 }
 
-export function CitationBadge({ citation, isActive, onSelect }: CitationBadgeProps) {
+export function CitationBadge({
+  citation,
+  isActive,
+  occurrenceKey,
+  variant = 'inline',
+  onSelect,
+}: CitationBadgeProps) {
   const shortDoc =
-    citation.docName.length > 20
-      ? `${citation.docName.slice(0, 17)}...pdf`
+    citation.docName.length > 22
+      ? `${citation.docName.slice(0, 19)}...pdf`
       : citation.docName;
 
   return (
-    <Tooltip.Provider delayDuration={180}>
+    <Tooltip.Provider delayDuration={160}>
       <Tooltip.Root>
         <Tooltip.Trigger asChild>
-          <button
-            type="button"
-            onClick={() => onSelect(citation)}
-            className={cn(
-              'inline-flex items-center gap-1 px-2 py-0.5 mx-0.5 rounded-full text-[11.5px] font-medium align-baseline transition-all duration-150 cursor-pointer border',
-              isActive
-                ? 'bg-amber-100 text-amber-950 border-amber-400 ring-2 ring-amber-300/60 shadow-xs'
-                : 'bg-[#EEF4FF] text-[#1D4ED8] border-blue-200/80 hover:bg-amber-50 hover:text-amber-900 hover:border-amber-300'
-            )}
-          >
-            <span
+          {variant === 'inline' ? (
+            <button
+              type="button"
+              onClick={() => onSelect(citation, occurrenceKey)}
+              aria-label={`Citation ${citation.label}: ${citation.docName} page ${citation.page}`}
               className={cn(
-                'inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] font-bold',
+                'inline-flex items-center justify-center min-w-[20px] h-[18px] px-1.5 mx-0.5 -translate-y-[1px] rounded-md text-[10.5px] font-semibold tabular-nums align-baseline transition-all duration-150 cursor-pointer border',
                 isActive
-                  ? 'bg-amber-500 text-white'
-                  : 'bg-blue-600 text-white'
+                  ? 'bg-amber-500 text-white border-amber-600 ring-2 ring-amber-300/70 shadow-xs'
+                  : 'bg-[#EEF4FF] text-[#1D4ED8] border-blue-200/80 hover:bg-amber-100 hover:text-amber-900 hover:border-amber-300'
               )}
             >
               {citation.label}
-            </span>
-            <span>หน้า {citation.page}</span>
-            <span className="text-slate-400">•</span>
-            <span className="max-w-[120px] truncate">{shortDoc}</span>
-          </button>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onSelect(citation, occurrenceKey)}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-all duration-150 cursor-pointer border',
+                isActive
+                  ? 'bg-amber-50 text-amber-950 border-amber-400 ring-2 ring-amber-200/70 shadow-2xs'
+                  : 'bg-[#F8FAFC] text-slate-700 border-slate-200/80 hover:bg-blue-50/70 hover:text-blue-700 hover:border-blue-200'
+              )}
+            >
+              <span
+                className={cn(
+                  'inline-flex items-center justify-center w-4 h-4 rounded-sm text-[10px] font-bold shrink-0',
+                  isActive
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-blue-600 text-white'
+                )}
+              >
+                {citation.label}
+              </span>
+              <span className="truncate max-w-[140px]">{shortDoc}</span>
+              <span className="text-slate-400">•</span>
+              <span className="text-slate-500 shrink-0">หน้า {citation.page}</span>
+            </button>
+          )}
         </Tooltip.Trigger>
 
         <Tooltip.Portal>

@@ -7,7 +7,6 @@ import {
   FileUp,
   Loader2,
   PanelRightOpen,
-  Settings2,
   Sparkles,
   User,
 } from 'lucide-react';
@@ -35,9 +34,9 @@ interface ChatPaneProps {
   onChangeLlmConfig: (cfg: LlmConfig) => void;
   isGenerating: boolean;
   isPdfOpen: boolean;
-  activeCitationId: string | null;
+  activeCitationKey: string | null;
   onSendQuery: (query: string) => void;
-  onSelectCitation: (citation: CitationItem) => void;
+  onSelectCitation: (citation: CitationItem, occurrenceKey?: string) => void;
   onTogglePdfPane: () => void;
   onUploadPdf: (file: File) => void;
 }
@@ -52,14 +51,14 @@ export function ChatPane({
   onChangeLlmConfig,
   isGenerating,
   isPdfOpen,
-  activeCitationId,
+  activeCitationKey,
   onSendQuery,
   onSelectCitation,
   onTogglePdfPane,
   onUploadPdf,
 }: ChatPaneProps) {
   const [input, setInput] = useState('');
-  const [showLlmSettings, setShowLlmSettings] = useState(false);
+  const showLlmSettings = false;
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -143,21 +142,6 @@ export function ChatPane({
               <span>ทดสอบ RAG</span>
             </button>
           </div>
-
-          {/* Optional LLM API Settings */}
-          <button
-            type="button"
-            onClick={() => setShowLlmSettings((v) => !v)}
-            className={cn(
-              'p-1.5 rounded-full border transition-colors cursor-pointer',
-              showLlmSettings || llmConfig.apiKey
-                ? 'bg-blue-50 text-blue-700 border-blue-200'
-                : 'bg-[#F0F4F9] text-slate-600 hover:bg-slate-200/80 border-slate-200/70'
-            )}
-            title="ตั้งค่า OpenAI / OpenRouter / Ollama LLM API"
-          >
-            <Settings2 className="w-3.5 h-3.5" />
-          </button>
 
           {/* Hidden PDF Upload Input */}
           <input
@@ -290,9 +274,10 @@ export function ChatPane({
                           <PipelineStepper steps={msg.pipelineSteps} />
                         )}
                         <MarkdownMessage
+                          messageId={msg.id}
                           content={msg.content}
                           citations={msg.citations}
-                          activeCitationId={activeCitationId}
+                          activeCitationKey={activeCitationKey}
                           onSelectCitation={onSelectCitation}
                         />
                       </div>

@@ -31,6 +31,7 @@ export function App() {
   const [isPdfOpen, setIsPdfOpen] = useState(false);
   const [activeDocId, setActiveDocId] = useState<string>('cpall-2025');
   const [activeCitation, setActiveCitation] = useState<CitationItem | null>(null);
+  const [activeCitationKey, setActiveCitationKey] = useState<string | null>(null);
   const [highlightKey, setHighlightKey] = useState(0);
 
   // Resizable split ratio (default 55% chat / 45% PDF)
@@ -100,10 +101,11 @@ export function App() {
     };
   }, []);
 
-  const handleSelectCitation = useCallback((citation: CitationItem) => {
+  const handleSelectCitation = useCallback((citation: CitationItem, occurrenceKey?: string) => {
     setIsPdfOpen(true);
     setActiveDocId(citation.docId);
     setActiveCitation(citation);
+    setActiveCitationKey(occurrenceKey ?? citation.id);
     setHighlightKey((k) => k + 1);
   }, []);
 
@@ -234,7 +236,7 @@ export function App() {
           onChangeLlmConfig={setLlmConfig}
           isGenerating={isGenerating}
           isPdfOpen={isPdfOpen}
-          activeCitationId={activeCitation?.id ?? null}
+          activeCitationKey={activeCitationKey}
           onSendQuery={handleSendQuery}
           onSelectCitation={handleSelectCitation}
           onTogglePdfPane={() => setIsPdfOpen((open) => !open)}

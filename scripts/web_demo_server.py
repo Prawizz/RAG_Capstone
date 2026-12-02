@@ -43,7 +43,7 @@ if str(ROOT) not in sys.path:
 from app.access import AclStore, Box, FileAcl, Visibility
 from app.chunking import make_chunks
 from app.citations import build_citations_from_hits
-from app.config import Settings
+from app.config import Settings, load_env_file
 from app.embedding import EmbeddingUnavailable, get_embedder
 from app.extraction.pipeline import extract_file
 from app.models import (
@@ -440,28 +440,11 @@ def _synthesize_with_llm(
     base_url: Optional[str] = None,
     model: Optional[str] = None,
 ) -> tuple[Optional[str], str]:
-    """Calls an OpenAI-compatible LLM (OpenAI, OpenRouter, Ollama, vLLM) if configured,
-    returning (answer_markdown, engine_label). Returns (None, reason) if unavailable.
+    """Calls Google Gemini API (if GEMINI_API_KEY is set in .env / env / UI) or an
+    OpenAI-compatible LLM (OpenAI, OpenRouter, Ollama) if configured.
+    Returns (answer_markdown, engine_label). Returns (None, reason) if unavailable.
     """
-    resolved_key = (api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
-    resolved_base = (base_url or os.environ.get("LLM_BASE_URL") or "").strip().rstrip("/")
-    resolved_model = (model or os.environ.get("LLM_MODEL") or "gpt-4o-mini").strip()
-
-    if not resolved_key and not resolved_base:
-        # Probe local Ollama if no API key was provided
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.6) as resp:
-                tags = json.loads(resp.read().decode("utf-8"))
-                models = [m.get("name") for m in tags.get("models", []) if m.get("name")]
-                if models:
-                    resolved_base = "http://127.0.0.1:11434/v1"
-                    resolved_model = model or models[0]
-                    resolved_key = "ollama"
-        except Exception:
-            return None, "Local Grounded Synthesizer (No external LLM key/Ollama detected)"
-
-    if not resolved_base:
-        resolved_base = "https://api.openai.com/v1"
+    env_vars = load_env_file(ROOT / ".env")
 
     context_blocks = "\n\n".join(
         f"[{ev['cit_id']}] (Doc: {ev['docName']}, Page {ev['page']}): {ev['full_text'][:1100]}"
@@ -474,13 +457,76 @@ def _synthesize_with_llm(
         "2. ทุกข้อเท็จจริงต้องใส่ citation tag รูปแบบ [[cit-xxx]] ตรงตาม ID ใน Context\n"
         "3. จัดรูปแบบเป็น Markdown ที่อ่านง่าย มีหัวข้อและ bullet points ชัดเจน"
     )
+    user_prompt = f"คำถาม: {query}\n\nContext:\n{context_blocks}"
+
+    # 1. Try Google Gemini API first (native generativelanguage.googleapis.com)
+    gemini_key = (
+        (api_key if api_key and api_key.strip().startswith("AIza") else "")
+        or os.environ.get("GEMINI_API_KEY")
+        or env_vars.get("GEMINI_API_KEY")
+        or ""
+    ).strip()
+
+    if gemini_key and not base_url:
+        gemini_model = (
+            model
+            or os.environ.get("GEMINI_MODEL")
+            or env_vars.get("GEMINI_MODEL")
+            or "gemini-3.5-flash-lite"
+        ).strip()
+        gemini_url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{gemini_model}:generateContent?key={gemini_key}"
+        )
+        gemini_payload = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": 0.1},
+            }
+        ).encode("utf-8")
+        gemini_req = urllib.request.Request(
+            gemini_url,
+            data=gemini_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(gemini_req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                return text, f"Gemini ({gemini_model})"
+        except Exception as exc:
+            log.warning("Gemini API call failed (%s); checking OpenAI/Ollama fallback", exc)
+
+    # 2. Try OpenAI-compatible API / Local Ollama
+    resolved_key = (api_key or os.environ.get("OPENAI_API_KEY") or env_vars.get("OPENAI_API_KEY") or "").strip()
+    resolved_base = (base_url or os.environ.get("LLM_BASE_URL") or env_vars.get("LLM_BASE_URL") or "").strip().rstrip("/")
+    resolved_model = (model or os.environ.get("LLM_MODEL") or env_vars.get("LLM_MODEL") or "gpt-4o-mini").strip()
+
+    if not resolved_key and not resolved_base:
+        # Probe local Ollama if no API key was provided
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.6) as resp:
+                tags = json.loads(resp.read().decode("utf-8"))
+                models = [m.get("name") for m in tags.get("models", []) if m.get("name")]
+                if models:
+                    resolved_base = "http://127.0.0.1:11434/v1"
+                    resolved_model = model or models[0]
+                    resolved_key = "ollama"
+        except Exception:
+            return None, "Local Grounded Synthesizer (No GEMINI_API_KEY / LLM detected)"
+
+    if not resolved_base:
+        resolved_base = "https://api.openai.com/v1"
+
     payload = json.dumps(
         {
             "model": resolved_model,
             "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"คำถาม: {query}\n\nContext:\n{context_blocks}"},
+                {"role": "user", "content": user_prompt},
             ],
         }
     ).encode("utf-8")

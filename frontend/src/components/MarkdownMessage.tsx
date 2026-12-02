@@ -3,26 +3,28 @@ import type { CitationItem } from '../types/rag';
 import { CitationBadge } from './CitationBadge';
 
 interface MarkdownMessageProps {
+  messageId?: string;
   content: string;
   citations?: CitationItem[];
-  activeCitationId?: string | null;
-  onSelectCitation: (citation: CitationItem) => void;
+  activeCitationKey?: string | null;
+  onSelectCitation: (citation: CitationItem, occurrenceKey?: string) => void;
 }
 
 /**
  * Lightweight, zero-dependency Markdown + inline [[cit-id]] badge renderer
- * tailored for structured RAG answers (headings, bullets, bold, inline code).
+ * tailored for structured RAG answers (headings, bullets, bold, inline code)
+ * with a clean Perplexity-style Sources strip at the bottom.
  */
 export function MarkdownMessage({
+  messageId = 'msg',
   content,
   citations = [],
-  activeCitationId,
+  activeCitationKey,
   onSelectCitation,
 }: MarkdownMessageProps) {
   const citationMap = new Map(citations.map((c) => [c.id, c]));
 
   const renderInline = (text: string, keyPrefix: string): React.ReactNode[] => {
-    // Split by [[cit-id]], **bold**, and `code`
     const tokenRegex = /(\[\[[^\]]+\]\]|\*\*[^*]+\*\*|`[^`]+`)/g;
     const parts = text.split(tokenRegex);
 
@@ -32,11 +34,14 @@ export function MarkdownMessage({
         const citId = part.slice(2, -2).trim();
         const cit = citationMap.get(citId);
         if (cit) {
+          const occKey = `${messageId}:${cit.id}:${key}`;
           return (
             <CitationBadge
               key={key}
               citation={cit}
-              isActive={activeCitationId === cit.id}
+              occurrenceKey={occKey}
+              variant="inline"
+              isActive={activeCitationKey === occKey}
               onSelect={onSelectCitation}
             />
           );
@@ -118,5 +123,33 @@ export function MarkdownMessage({
 
   flushList(lines.length);
 
-  return <div className="space-y-1">{blocks}</div>;
+  return (
+    <div className="space-y-1">
+      {blocks}
+
+      {/* Clean Sources Footer Strip */}
+      {citations.length > 0 && (
+        <div className="mt-4 pt-3 border-t border-slate-100">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+            แหล่งอ้างอิง ({citations.length})
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {citations.map((cit) => {
+              const cardKey = `${messageId}:card:${cit.id}`;
+              return (
+                <CitationBadge
+                  key={cardKey}
+                  citation={cit}
+                  occurrenceKey={cardKey}
+                  variant="card"
+                  isActive={activeCitationKey === cardKey}
+                  onSelect={onSelectCitation}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
