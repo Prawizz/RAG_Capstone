@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
-  BookOpen,
   Bot,
   Cpu,
   FileUp,
@@ -88,10 +87,12 @@ export function ChatPane({
     <div className="flex flex-col h-full bg-white relative overflow-hidden">
       {/* Top Header */}
       <header className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-slate-100 bg-white/90 backdrop-blur-md z-10 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex items-center justify-center w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm shrink-0">
-            <BookOpen className="w-4 h-4" />
-          </div>
+        <div className="flex items-center gap-3 min-w-0">
+          <img
+            src="/logo-header.svg"
+            alt={PROJECT_TITLE}
+            className="h-8 w-auto object-contain shrink-0"
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-semibold text-slate-900 truncate font-display">
